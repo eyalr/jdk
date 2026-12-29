@@ -194,7 +194,7 @@ inline void BitMap::par_clear_range(idx_t beg, idx_t end, RangeSizeHint hint) {
 // The benefit from aligned_left is even smaller, as there is no savings in
 // the setup of the word search loop.
 
-template<BitMap::bm_word_t flip, bool aligned_right>
+template<BitMap::bm_word_t flip, bool aligned_right, bool skip_empty_blocks>
 inline BitMap::idx_t BitMap::find_first_bit_impl(idx_t beg, idx_t end) const {
   static_assert(flip == find_ones_flip || flip == find_zeros_flip);
   verify_range(beg, end);
@@ -215,6 +215,24 @@ inline BitMap::idx_t BitMap::find_first_bit_impl(idx_t beg, idx_t end) const {
       idx_t word_limit = aligned_right
         ? to_words_align_down(end) // Minuscule savings when aligned.
         : to_words_align_up(end);
+#if defined(AMD64) || (defined(AARCH64) && defined(__ARM_NEON))
+      if constexpr (skip_empty_blocks) {
+        static_assert(flip == find_ones_flip);
+        // Probe one cache line of words before paying for a vector search.
+        // With at least one more complete line following it, every hit in
+        // this prefix is strictly inside the requested range.
+        constexpr idx_t words = 64 / sizeof(bm_word_t);
+        if (word_limit - word_index > 2 * words) {
+          for (idx_t i = 0; i < words; ++i) {
+            cword = map()[++word_index];
+            if (cword != 0) {
+              return bit_index(word_index) + count_trailing_zeros(cword);
+            }
+          }
+          word_index = skip_zero_words(word_index + 1, word_limit) - 1;
+        }
+      }
+#endif
       while (++word_index < word_limit) {
         cword = flipped_word(word_index, flip);
         if (cword != 0) {
@@ -276,6 +294,11 @@ inline BitMap::idx_t BitMap::find_last_bit_impl(idx_t beg, idx_t end) const {
     }
   }
   return end;
+}
+
+inline BitMap::idx_t
+BitMap::find_first_set_bit_in_sparse_range(idx_t beg, idx_t end) const {
+  return find_first_bit_impl<find_ones_flip, false, true>(beg, end);
 }
 
 inline BitMap::idx_t

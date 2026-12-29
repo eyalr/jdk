@@ -68,6 +68,13 @@ public:
   // Initializes the underlying BitMap to cover the given area.
   void initialize(MemRegion heap, G1RegionToSpaceMapper* storage);
 
+  // Full GC and verification walk object-aligned addresses. The marks
+  // ahead of the current object are stable for the duration of the search.
+  inline HeapWord* next_marked_in_stable_range(HeapWord* addr, HeapWord* limit) const {
+    return offset_to_addr(_bm.find_first_set_bit_in_sparse_range(addr_to_offset(addr),
+                                                                 addr_to_offset(limit)));
+  }
+
   // Apply the closure to the addresses that correspond to marked bits in the bitmap.
   inline bool iterate(G1CMBitMapClosure* cl, MemRegion mr);
 };

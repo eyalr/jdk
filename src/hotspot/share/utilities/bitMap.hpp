@@ -100,8 +100,10 @@ class BitMap {
   //   find_{zeros,ones}_flip.
   // - aligned_right is true if end is a priori on a bm_word_t boundary.
   // - returns end if not found.
-  template<bm_word_t flip, bool aligned_right>
+  template<bm_word_t flip, bool aligned_right, bool skip_empty_blocks = false>
   inline idx_t find_first_bit_impl(idx_t beg, idx_t end) const;
+
+  idx_t skip_zero_words(idx_t index, idx_t limit) const;
 
   // Helper for find_last_{set,clear}_bit variants.
   // - flip designates whether searching for 1s or 0s.  Must be one of
@@ -333,6 +335,9 @@ class BitMap {
   // precondition: beg and end form a valid range for the bitmap.
   idx_t find_first_set_bit(idx_t beg, idx_t end) const;
   idx_t find_first_clear_bit(idx_t beg, idx_t end) const;
+
+  // For sparse, stable ranges only. May read ahead within the search range.
+  inline idx_t find_first_set_bit_in_sparse_range(idx_t beg, idx_t end) const;
 
   idx_t find_first_set_bit(idx_t beg) const {
     return find_first_set_bit(beg, size());

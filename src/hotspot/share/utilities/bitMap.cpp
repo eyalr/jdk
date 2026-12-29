@@ -30,10 +30,45 @@
 #include "utilities/debug.hpp"
 #include "utilities/population_count.hpp"
 
+#ifdef AMD64
+#include <emmintrin.h>
+#elif defined(AARCH64) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 using bm_word_t = BitMap::bm_word_t;
 using idx_t = BitMap::idx_t;
 
 static_assert(sizeof(bm_word_t) == BytesPerWord); // "Implementation assumption."
+
+#if defined(AMD64) || (defined(AARCH64) && defined(__ARM_NEON))
+// Skip complete blocks after the scalar prefix has found a gap.
+// The caller guarantees that all words up to limit are safe to read.
+BitMap::idx_t BitMap::skip_zero_words(idx_t index, idx_t limit) const {
+  constexpr idx_t step = 64 / sizeof(bm_word_t);
+  for (; limit - index >= step; index += step) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(map() + index);
+#ifdef AMD64
+    auto load = [](const uint8_t* q) {
+      return _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+    };
+    __m128i lo = _mm_or_si128(load(p), load(p + 16));
+    __m128i hi = _mm_or_si128(load(p + 32), load(p + 48));
+    __m128i zeros = _mm_cmpeq_epi8(_mm_or_si128(lo, hi), _mm_setzero_si128());
+    if (_mm_movemask_epi8(zeros) != 0xffff) {
+      break;
+    }
+#else
+    uint8x16_t lo = vorrq_u8(vld1q_u8(p), vld1q_u8(p + 16));
+    uint8x16_t hi = vorrq_u8(vld1q_u8(p + 32), vld1q_u8(p + 48));
+    if (vmaxvq_u8(vorrq_u8(lo, hi)) != 0) {
+      break;
+    }
+#endif
+  }
+  return index;
+}
+#endif
 
 // For the BitMaps with allocators that don't support reallocate
 template <class BitMapWithAllocator>

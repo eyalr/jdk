@@ -179,7 +179,7 @@ inline void G1HeapRegion::apply_to_marked_objects(G1CMBitMap* bitmap, ApplyToMar
       oop current = cast_to_oop(next_addr);
       next_addr += closure->apply(current);
     } else {
-      next_addr = bitmap->get_next_marked_addr(next_addr, limit);
+      next_addr = bitmap->next_marked_in_stable_range(next_addr, limit);
     }
   }
 
