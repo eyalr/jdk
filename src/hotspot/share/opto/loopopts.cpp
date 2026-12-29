@@ -43,6 +43,7 @@
 #include "opto/valuetypenode.hpp"
 #include "opto/vectornode.hpp"
 #include "utilities/checkedCast.hpp"
+#include "utilities/growableArray.hpp"
 #include "utilities/macros.hpp"
 
 //=============================================================================
@@ -4694,6 +4695,468 @@ bool PhaseIdealLoop::duplicate_loop_backedge(IdealLoopTree* loop, Node_List<Node
   return true;
 }
 
+namespace {
+
+// A loop such as "if (a[i] == x || a[i] == y) count++" can be reduced to
+// count += truecount((bytes == x) | (bytes == y)). Combine masks before
+// counting so that a byte that matches both alternatives is counted once.
+//
+// One count is a short-circuit chain on the same byte. Record its comparisons
+// from the innermost branch outwards, including how to combine their masks.
+struct ByteCountTest {
+  Node* value;
+  BoolTest::mask test;
+  int bias;
+  int limit;
+  bool use_or;
+
+  bool operator==(const ByteCountTest& other) const {
+    return value == other.value && test == other.test && bias == other.bias &&
+           limit == other.limit && use_or == other.use_or;
+  }
+};
+
+struct ByteCountLane {
+  LoadNode* load = nullptr;
+  uint uses = 0;
+};
+
+struct ByteCountPredicate {
+  static constexpr uint max_tests = 4;
+  ByteCountTest tests[max_tests] = {};
+  uint length = 0;
+
+  bool add_test(Node* condition, bool positive, bool use_or, ByteCountLane& lane) {
+    if (condition->outcnt() != 1 || length == max_tests) {
+      return false;
+    }
+    Node* cmp;
+    BoolTest::mask test;
+    if (condition->is_Bool()) {
+      cmp = condition->in(1);
+      if (cmp->Opcode() != Op_CmpI && cmp->Opcode() != Op_CmpU) {
+        return false;
+      }
+      BoolTest t = condition->as_Bool()->_test;
+      test = positive ? t._test : t.negate();
+    } else if (condition->Opcode() == Op_CmpLTMask && positive) {
+      cmp = condition;
+      test = BoolTest::lt;
+    } else {
+      return false;
+    }
+    if (cmp->outcnt() != 1 || test >= BoolTest::never ||
+        test == BoolTest::overflow || test == BoolTest::no_overflow) {
+      return false;
+    }
+
+    Node* input = cmp->in(1);
+    Node* value = cmp->in(2);
+    int bias = 0;
+    int limit = 0;
+    if (cmp->Opcode() == Op_CmpU) {
+      // (unsigned)(b - lo) <= extent. Rotate lo to -128 for a signed
+      // byte comparison. The entire interval must fit without wrapping.
+      if (input->Opcode() != Op_AddI || input->outcnt() != 1 ||
+          (test != BoolTest::le && test != BoolTest::lt && test != BoolTest::ge && test != BoolTest::gt)) {
+        return false;
+      }
+      int offset = input->in(2)->find_int_con(max_jint);
+      int extent = value->find_int_con(-1);
+      if (offset < -127 || offset > 128 || extent < 0 || extent > 256) {
+        return false;
+      }
+      extent -= (test == BoolTest::lt || test == BoolTest::ge) ? 1 : 0;
+      if (extent < 0 || extent - offset > 127) {
+        return false;
+      }
+      test = (test == BoolTest::le || test == BoolTest::lt) ? BoolTest::le : BoolTest::gt;
+      bias = offset < 0 ? offset + 128 : offset - 128;
+      limit = extent - 128;
+      value = nullptr;
+      input = input->in(1);
+      if (input->Opcode() != Op_LoadB) {
+        return false;
+      }
+    } else {
+      if (value->Opcode() == Op_LoadB || value->Opcode() == Op_LoadUB) {
+        std::swap(input, value);
+        test = BoolTest(test).commute();
+      }
+      if (input->Opcode() == Op_LoadUB) {
+        // Convert both operands from unsigned to signed byte order.
+        int c = value->find_int_con(-1);
+        if (c < 0 || c > 255) {
+          return false;
+        }
+        bias = -128;
+        limit = c - 128;
+        value = nullptr;
+      } else if (input->Opcode() != Op_LoadB) {
+        return false;
+      }
+    }
+    if (lane.load != nullptr && lane.load != input) {
+      return false;
+    }
+    lane.load = input->as_Load();
+    lane.uses++;
+    tests[length++] = {value, test, bias, limit, use_or};
+    return true;
+  }
+
+  bool operator==(const ByteCountPredicate& other) const {
+    if (length != other.length) {
+      return false;
+    }
+    for (uint i = 0; i < length; i++) {
+      if (!(tests[i] == other.tests[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+static bool byte_count_increment(Node* n) {
+  return n->Opcode() == Op_AddI && n->in(2)->find_int_con(0) == 1;
+}
+
+static bool byte_count_edge(Node* n) {
+  return n != nullptr && (n->is_IfTrue() || n->is_IfFalse()) && n->outcnt() == 1 &&
+         n->in(0)->Opcode() == Op_If && n->in(0)->outcnt() == 2;
+}
+
+// Only allow one live continuation after each test. Every other edge
+// must flow directly to one of the two outcomes, count or count + 1.
+// Single-use edges and exact Region users exclude any pinned side effects.
+static Node* match_byte_count_phi(Node* phi, Node*& ctrl, ByteCountLane& lane,
+                                  ByteCountPredicate& pred, GrowableArray<IfNode*>& branches) {
+  constexpr uint max_edges = ByteCountPredicate::max_tests + 1;
+  if (ctrl == nullptr || phi->in(0) != ctrl || phi->req() != ctrl->req() ||
+      ctrl->Opcode() != Op_Region || ctrl->in(0) != ctrl ||
+      ctrl->outcnt() != 3 || ctrl->req() < 3 || ctrl->req() > max_edges + 1) {
+    return nullptr;
+  }
+  Node* inc = nullptr;
+  for (uint i = 1; i < phi->req(); i++) {
+    if (phi->in(i) != nullptr && byte_count_increment(phi->in(i))) {
+      inc = phi->in(i);
+      break;
+    }
+  }
+  if (inc == nullptr) {
+    return nullptr;
+  }
+  Node* prev = inc->in(1);
+  Node* edges[max_edges];
+  bool increment[max_edges];
+  uint count = 0;
+  uint inc_uses = 0;
+  for (uint i = 1; i < ctrl->req(); i++) {
+    bool add = phi->in(i) == inc;
+    if (!add && phi->in(i) != prev) {
+      return nullptr;
+    }
+    inc_uses += add;
+    Node* arm = ctrl->in(i);
+    if (arm == nullptr) {
+      return nullptr;
+    }
+    bool merged = arm->Opcode() == Op_Region;
+    if (merged && (arm->in(0) != arm || arm->outcnt() != 2 || arm->req() < 3)) {
+      return nullptr;
+    }
+    uint size = merged ? arm->req() - 1 : 1;
+    for (uint j = 0; j < size; j++) {
+      Node* edge = merged ? arm->in(j + 1) : arm;
+      if (count == max_edges || !byte_count_edge(edge)) {
+        return nullptr;
+      }
+      increment[count] = add;
+      edges[count++] = edge;
+    }
+  }
+  if (inc->outcnt() != inc_uses || prev->outcnt() != phi->req() - inc_uses) {
+    return nullptr;
+  }
+
+  // Find the last test by its two terminal projections, then walk back
+  // along the control chain consuming the remaining exits one at a time.
+  Node* edge = nullptr;
+  for (uint i = 0; i < count && edge == nullptr; i++) {
+    for (uint j = i + 1; j < count; j++) {
+      if (edges[i]->in(0) == edges[j]->in(0) && increment[i] != increment[j]) {
+        edge = edges[i];
+        edges[i] = nullptr;
+        break;
+      }
+    }
+  }
+  for (uint remaining = count - 1; remaining != 0; remaining--) {
+    if (!byte_count_edge(edge)) {
+      return nullptr;
+    }
+    Node* iff = edge->in(0);
+    uint i = 0;
+    while (i < count && (edges[i] == nullptr || edges[i]->in(0) != iff)) {
+      i++;
+    }
+    if (i == count || edges[i]->Opcode() == edge->Opcode()) {
+      return nullptr;
+    }
+    bool positive = edges[i]->is_IfTrue() == increment[i];
+    if (!pred.add_test(iff->in(1), positive, pred.length != 0 && increment[i], lane)) {
+      return nullptr;
+    }
+    branches.append(iff->as_If());
+    edges[i] = nullptr;
+    edge = iff->in(0);
+  }
+  ctrl = edge;
+  return prev;
+}
+
+// Depending on profiling the same increment can be a branch, a conditional
+// move, or an addition of a zero-or-one result.
+static Node* match_byte_count_step(Node* result, Node*& ctrl, ByteCountLane& lane,
+                                   ByteCountPredicate& pred, GrowableArray<IfNode*>& branches) {
+  if (result->is_Phi()) {
+    return match_byte_count_phi(result, ctrl, lane, pred, branches);
+  }
+  Node* prev = nullptr;
+  Node* move = result;
+  if (result->Opcode() == Op_AddI) {
+    int op = result->in(2)->Opcode();
+    int index = op == Op_CMoveI || op == Op_AndI ? 2 : 1;
+    move = result->in(index);
+    prev = result->in(3 - index);
+    if (move->outcnt() != 1 || prev->outcnt() != 1) {
+      return nullptr;
+    }
+    if (move->Opcode() == Op_AndI && move->in(2)->find_int_con(0) == 1 &&
+        move->in(1)->Opcode() == Op_CmpLTMask) {
+      return pred.add_test(move->in(1), true, false, lane) ? prev : nullptr;
+    }
+  }
+  if (move->Opcode() != Op_CMoveI) {
+    return nullptr;
+  }
+  Node* t = move->in(CMoveNode::IfTrue);
+  Node* f = move->in(CMoveNode::IfFalse);
+  bool positive;
+  if (prev == nullptr) {
+    positive = byte_count_increment(t);
+    Node* inc = positive ? t : f;
+    prev = positive ? f : t;
+    if (!byte_count_increment(inc) || inc->in(1) != prev || inc->outcnt() != 1 || prev->outcnt() != 2) {
+      return nullptr;
+    }
+  } else {
+    positive = t->find_int_con(0) == 1;
+    if ((positive ? t : f)->find_int_con(0) != 1 || (positive ? f : t)->find_int_con(1) != 0) {
+      return nullptr;
+    }
+  }
+  return pred.add_test(move->in(CMoveNode::Condition), positive, false, lane) ? prev : nullptr;
+}
+
+// Avoid extra control-flow analysis on loops that cannot use this transform.
+static bool can_try_byte_count(CountedLoopNode* cl) {
+  // The x86 implementation of VectorMaskTrueCount uses a scalar popcnt.
+  X86_ONLY(if (!UsePopCountInstruction) { return false; })
+  int lanes = cl->unrolled_count();
+  return SuperWordReductions && AutoVectorizationOverrideProfitability != 0 &&
+         !VLoop::vectors_should_be_aligned() && lanes >= 2 && lanes <= 16 &&
+         (lanes >= 8 || cl->profile_trip_cnt() >= 128);
+}
+
+static bool supports_byte_count(int lanes, const ByteCountPredicate* preds, uint ncounts) {
+  if (!Matcher::match_rule_supported_vector(Op_LoadVector, lanes, T_BYTE) ||
+      !Matcher::match_rule_supported_vector(Op_Replicate, lanes, T_BYTE) ||
+      !Matcher::match_rule_supported_vector(Op_VectorMaskCmp, lanes, T_BYTE) ||
+      !Matcher::match_rule_supported_vector(Op_VectorMaskTrueCount, lanes, T_BYTE)) {
+    return false;
+  }
+  const TypeVect* mt = TypeVect::makemask(T_BYTE, lanes);
+  for (uint j = 0; j < ncounts; j++) {
+    for (uint i = 0; i < preds[j].length; i++) {
+      const ByteCountTest& term = preds[j].tests[i];
+      if (term.bias != 0 && !Matcher::match_rule_supported_vector(Op_AddVB, lanes, T_BYTE)) {
+        return false;
+      }
+      if (i != 0) {
+        int op = term.use_or ? Op_OrV : Op_AndV;
+        int mask_op = term.use_or ? Op_OrVMask : Op_AndVMask;
+        if (!Matcher::match_rule_supported_vector_masked(mask_op, lanes, T_BYTE) &&
+            (mt->is_pvectmask() || !Matcher::match_rule_supported_vector(op, lanes, T_BYTE))) {
+          return false;
+        }
+      }
+    }
+  }
+  return Matcher::mask_op_prefers_predicate(Op_VectorMaskTrueCount, mt) ||
+         Matcher::match_rule_supported_vector(Op_VectorStoreMask, lanes, T_BYTE);
+}
+
+// Replace one unrolled group in the main loop. Each vector lane
+// corresponds to an original checked load. Leave the scalar tail alone.
+// Keep the predicate arrays and VPointer temporaries off the stack of the
+// general auto-vectorizer when this pattern is ineligible.
+NOINLINE static bool try_vectorize_byte_count(const VLoop& vloop) {
+  CountedLoopNode* cl = vloop.cl();
+  int lanes = vloop.iv_stride();
+  // Limit unrolling to 16 bytes to bound compilation cost and code size.
+  int max_lanes = MIN2(16, (int)Matcher::max_vector_size_auto_vectorization(T_BYTE));
+  Node* ctrl = vloop.cl_exit()->in(0);
+  if (lanes != cl->unrolled_count() || lanes > max_lanes ||
+      (ctrl != cl && ctrl->Opcode() != Op_Region)) {
+    return false;
+  }
+
+  constexpr uint max_counts = 2;
+  uint ncounts = 0;
+  PhiNode* counts[max_counts];
+  Node* steps[max_counts];
+  for (DUIterator_Fast imax, i = cl->fast_outs(imax); i < imax; i++) {
+    Node* use = cl->fast_out(i);
+    if (use->is_Phi() && use != vloop.iv() && use->in(0) == cl) {
+      // Exclude all other reductions and loop-carried memory effects.
+      if (ncounts == max_counts || use->bottom_type()->basic_type() != T_INT) {
+        return false;
+      }
+      counts[ncounts] = use->as_Phi();
+      steps[ncounts++] = use->in(LoopNode::LoopBackControl);
+    }
+  }
+  if (ncounts == 0) {
+    return false;
+  }
+
+  PhaseIdealLoop* phase = vloop.phase();
+  PhaseIterGVN& igvn = phase->igvn();
+  ByteCountPredicate preds[max_counts];
+  GrowableArray<IfNode*> branches(0);
+  LoadNode* first = nullptr;
+  for (int i = 0; i < lanes; i++) {
+    ByteCountLane lane;
+    // Visit reductions in reverse control order. Moves have no control edges.
+    bool second_first = ncounts == 2 && steps[1]->is_Phi() && steps[1]->in(0) == ctrl;
+    for (uint k = 0; k < ncounts; k++) {
+      uint j = second_first ? 1 - k : k;
+      ByteCountPredicate pred;
+      steps[j] = match_byte_count_step(steps[j], ctrl, lane, pred, branches);
+      if (steps[j] == nullptr) {
+        return false;
+      }
+      if (i == 0) {
+        for (uint t = 0; t < pred.length; t++) {
+          Node* value = pred.tests[t].value;
+          // Truncating an arbitrary int would introduce false matches.
+          if (value != nullptr && (!igvn.type(value)->higher_equal(TypeInt::BYTE) ||
+                                   !vloop.is_pre_loop_invariant(value))) {
+            return false;
+          }
+        }
+        preds[j] = pred;
+      } else if (!(preds[j] == pred)) {
+        return false;
+      }
+    }
+    LoadNode* load = lane.load;
+    if (load == nullptr || load->outcnt() != lane.uses || !load->is_unordered() || load->is_unsafe_access() ||
+        load->is_mismatched_access() || load->is_unaligned_access() || load->barrier_data() != 0 ||
+        load->in_adr_type() == nullptr || !load->in_adr_type()->is_aryptr()) {
+      return false;
+    }
+    if (first == nullptr) {
+      if (vloop.in_bb(load->in(MemNode::Memory)) ||
+          (load->in(MemNode::Control) != nullptr && !phase->is_dominator(load->in(MemNode::Control), cl))) {
+        return false;
+      }
+    } else if (load->in(MemNode::Memory) != first->in(MemNode::Memory) ||
+               load->in(MemNode::Control) != first->in(MemNode::Control) ||
+               load->control_dependency() != first->control_dependency()) {
+      return false;
+    }
+    VPointer p(load, vloop);
+    if (!p.is_valid() || p.iv_scale() != 1 ||
+        (first != nullptr && !p.is_adjacent_to_and_before(VPointer(first, vloop)))) {
+      return false;
+    }
+    first = load;
+  }
+  for (uint j = 0; j < ncounts; j++) {
+    if (steps[j] != counts[j]) {
+      return false;
+    }
+  }
+  if (ctrl != cl) {
+    return false;
+  }
+
+  // Ask the ordinary unroller for a wider group once. It still checks the
+  // trip count and node budget. Revalidate every lane after unrolling.
+  if (SuperWordLoopUnrollAnalysis && UseSubwordForMaxVector && lanes < max_lanes &&
+      max_lanes >= 8 && LoopMaxUnroll >= max_lanes && cl->slp_max_unroll() < max_lanes &&
+      cl->profile_trip_cnt() >= max_lanes && supports_byte_count(max_lanes, preds, ncounts)) {
+    cl->set_slp_max_unroll(max_lanes);
+    cl->mark_passed_slp();
+    cl->mark_was_slp();
+    phase->C->set_major_progress();
+    return true;
+  }
+  if (lanes < 8 || !supports_byte_count(lanes, preds, ncounts)) {
+    return false;
+  }
+
+  auto register_vector = [&](Node* node) {
+    phase->register_new_node(node, cl);
+    igvn._worklist.push(node);
+    VectorNode::trace_new_vector(node, "AutoVectorization");
+    return node;
+  };
+  Node* bytes = register_vector(LoadVectorNode::make(Op_LoadB, first->in(MemNode::Control),
+                                                    first->in(MemNode::Memory), first->in(MemNode::Address),
+                                                    first->in_adr_type(), lanes, T_BYTE, first->control_dependency()));
+  const TypeVect* mt = TypeVect::makemask(T_BYTE, lanes);
+  for (uint j = 0; j < ncounts; j++) {
+    Node* mask = nullptr;
+    for (uint i = 0; i < preds[j].length; i++) {
+      const ByteCountTest& term = preds[j].tests[i];
+      Node* input = bytes;
+      if (term.bias != 0) {
+        Node* bias = register_vector(VectorNode::scalar2vector(phase->intcon(term.bias), lanes, T_BYTE));
+        input = register_vector(new AddVBNode(bytes, bias, TypeVect::make(T_BYTE, lanes)));
+      }
+      Node* value = term.value != nullptr ? term.value : phase->intcon(term.limit);
+      Node* values = register_vector(VectorNode::scalar2vector(value, lanes, T_BYTE));
+      Node* part = register_vector(new VectorMaskCmpNode(term.test, input, values, phase->intcon(term.test), mt));
+      mask = i == 0 ? part : register_vector(VectorNode::make_mask_node(term.use_or ? Op_OrV : Op_AndV,
+                                                                       mask, part, lanes, T_BYTE));
+    }
+    if (!Matcher::mask_op_prefers_predicate(Op_VectorMaskTrueCount, mt)) {
+      mask = register_vector(VectorStoreMaskNode::make(igvn, mask, T_BYTE, lanes));
+    }
+    Node* matches = register_vector(new VectorMaskTrueCountNode(mask, TypeInt::INT));
+    Node* sum = new AddINode(counts[j], matches);
+    phase->register_new_node(sum, cl);
+    igvn.replace_node(counts[j]->in(LoopNode::LoopBackControl), sum);
+  }
+
+  // The diamonds and short-circuit joins now have no observable effects.
+  for (IfNode* branch : branches) {
+    igvn.replace_input_of(branch, 1, phase->intcon(0));
+  }
+  cl->mark_loop_vectorized();
+  phase->C->set_max_vector_size(MAX2(phase->C->max_vector_size(), (uint)lanes));
+  cl->set_notpassed_slp();
+  cl->set_slp_max_unroll(0);
+  return true;
+}
+
+} // anonymous namespace
+
 // AutoVectorize the loop: replace scalar ops with vector ops.
 PhaseIdealLoop::AutoVectorizeStatus
 PhaseIdealLoop::auto_vectorize(IdealLoopTree* lpt, VSharedData &vshared) {
@@ -4708,8 +5171,17 @@ PhaseIdealLoop::auto_vectorize(IdealLoopTree* lpt, VSharedData &vshared) {
     return AutoVectorizeStatus::Impossible;
   }
 
-  VLoop vloop(lpt, false);
+  // Only a matched byte count may contain control flow.
+  bool try_byte_count = can_try_byte_count(cl);
+  VLoop vloop(lpt, try_byte_count);
   if (!vloop.check_preconditions()) {
+    return AutoVectorizeStatus::TriedAndFailed;
+  }
+
+  if (try_byte_count && try_vectorize_byte_count(vloop)) {
+    return AutoVectorizeStatus::Success;
+  }
+  if (vloop.cl_exit()->in(0) != cl) {
     return AutoVectorizeStatus::TriedAndFailed;
   }
 
