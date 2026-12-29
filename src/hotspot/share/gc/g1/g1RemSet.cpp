@@ -61,6 +61,70 @@
 #include "utilities/ticks.hpp"
 #include CPU_HEADER(gc/g1/g1Globals)
 
+#if defined(AMD64) || (defined(AARCH64) && defined(__ARM_NEON) && defined(VM_LITTLE_ENDIAN))
+#include "oops/refArrayKlass.inline.hpp"
+#include "utilities/count_trailing_zeros.hpp"
+#ifdef AMD64
+#include <emmintrin.h>
+#else
+#include <arm_neon.h>
+#endif
+
+// Scan only whole groups. Saturating signed narrowing preserves the distinction
+// between zero and every other reference encoding, including negative values.
+static inline uint64_t g1_non_null_mask(const narrowOop* p) {
+  static_assert(sizeof(narrowOop) == 4);
+#ifdef AMD64
+  auto load = [](const narrowOop* q) {
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+  };
+  __m128i lo = _mm_packs_epi32(load(p), load(p + 4));
+  __m128i hi = _mm_packs_epi32(load(p + 8), load(p + 12));
+  __m128i zeros = _mm_cmpeq_epi8(_mm_packs_epi16(lo, hi), _mm_setzero_si128());
+  return _mm_movemask_epi8(zeros) ^ 0xffffu;
+#else
+  auto load = [](const narrowOop* q) {
+    return vreinterpretq_s32_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(q)));
+  };
+  int16x8_t lo = vqmovn_high_s32(vqmovn_s32(load(p)), load(p + 4));
+  int16x8_t hi = vqmovn_high_s32(vqmovn_s32(load(p + 8)), load(p + 12));
+  int8x16_t bytes = vqmovn_high_s16(vqmovn_s16(lo), hi);
+  // SHRN packs two adjacent conditions per byte. Keep one bit per nibble.
+  uint8x16_t live = vmvnq_u8(vceqzq_s8(bytes));
+  uint8x8_t pairs = vshrn_n_u16(vreinterpretq_u16_u8(live), 4);
+  return vget_lane_u64(vreinterpret_u64_u8(pairs), 0) & 0x1111111111111111ULL;
+#endif
+}
+
+// Only the stop-the-world G1 scan of bounded ranges of compressed references.
+// Keep the ordinary loop for arrays that fit in a region and for dense slices.
+template <>
+inline void RefArrayKlass::oop_oop_iterate_elements_bounded<narrowOop, G1ScanCardClosure>(
+    refArrayOop a, G1ScanCardClosure* closure, void* low, void* high) {
+  narrowOop* const base = reinterpret_cast<narrowOop*>(a->base());
+  narrowOop* p = MAX2(base, static_cast<narrowOop*>(low));
+  narrowOop* const end = MIN2(base + a->length(), static_cast<narrowOop*>(high));
+  if (size_t(a->length()) >= G1HeapRegion::GrainBytes / sizeof(narrowOop)) {
+    while (p < end && end - p >= 16) {
+      uint64_t live = g1_non_null_mask(p);
+      if (live != 0) {
+        if (!is_power_of_2(live)) {
+          break;
+        }
+        constexpr uint bits_per_slot = AMD64_ONLY(1) AARCH64_ONLY(4);
+        // The closure ignores nulls. Pass the actual slot for normal checking,
+        // queueing and remembered-set updates.
+        Devirtualizer::do_oop(closure, p + count_trailing_zeros(live) / bits_per_slot);
+      }
+      p += 16;
+    }
+  }
+  for (; p < end; ++p) {
+    Devirtualizer::do_oop(closure, p);
+  }
+}
+#endif
+
 // Collects information about the overall heap root scan progress during an evacuation.
 //
 // Scanning the remembered sets works by first merging all sources of cards to be
