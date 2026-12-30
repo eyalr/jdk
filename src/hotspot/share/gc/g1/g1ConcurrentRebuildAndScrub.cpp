@@ -171,7 +171,8 @@ class G1RebuildRSAndScrubTask : public WorkerTask {
         return addr + scan_object(hr, addr);
       } else {
         // Found dead object (which klass has potentially been unloaded). Scrub to next marked object.
-        HeapWord* scrub_end = _bitmap->get_next_marked_addr(addr, limit);
+        // Remark has finalized the marks and we cannot yield during the search.
+        HeapWord* scrub_end = _bitmap->next_marked_in_stable_range(addr, limit);
         hr->fill_range_with_dead_objects(addr, scrub_end);
         // Return the next object to handle.
         return scrub_end;

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2017, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -68,8 +68,8 @@ public:
   // Initializes the underlying BitMap to cover the given area.
   void initialize(MemRegion heap, G1RegionToSpaceMapper* storage);
 
-  // Full GC and verification walk object-aligned addresses. The marks
-  // ahead of the current object are stable for the duration of the search.
+  // Both bounds must be object-aligned. The marks ahead of the current
+  // object must be stable for the duration of the search.
   inline HeapWord* next_marked_in_stable_range(HeapWord* addr, HeapWord* limit) const {
     return offset_to_addr(_bm.find_first_set_bit_in_sparse_range(addr_to_offset(addr),
                                                                  addr_to_offset(limit)));
