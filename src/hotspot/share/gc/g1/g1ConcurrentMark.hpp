@@ -876,8 +876,8 @@ private:
 
   // Visit a reference whose slot has already been counted.
   template <class T>
-  inline bool scan_reference(T* p);
-  inline bool deal_with_non_null_reference(const void* p, oop obj);
+  inline bool scan_array_reference(T* p);
+  ALWAYSINLINE bool deal_with_non_null_reference(const void* p, oop obj);
 
   // Scan the given range of elements in the objArray.
   inline void process_array_chunk(objArrayOop obj, size_t start, size_t end);

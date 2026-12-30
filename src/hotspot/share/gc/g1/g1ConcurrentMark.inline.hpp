@@ -197,7 +197,7 @@ inline void G1CMTask::process_array_chunk(objArrayOop obj, size_t start, size_t 
   _refs_reached += end - start;
   auto scan = [this, start, end](auto* base) {
     for (auto* p = base + start; p < base + end; ++p) {
-      scan_reference(p);
+      scan_array_reference(p);
     }
   };
   if (UseCompressedOops) {
@@ -382,11 +382,15 @@ inline bool G1CMTask::make_reference_grey(oop obj) {
 template <class T>
 inline bool G1CMTask::deal_with_reference(T* p) {
   increment_refs_reached();
-  return scan_reference(p);
+  oop const obj = RawAccess<MO_RELAXED>::oop_load(p);
+  if (obj == nullptr) {
+    return false;
+  }
+  return deal_with_non_null_reference(p, obj);
 }
 
 template <class T>
-inline bool G1CMTask::scan_reference(T* p) {
+inline bool G1CMTask::scan_array_reference(T* p) {
   T const value = RawAccess<MO_RELAXED>::oop_load(p);
   if (CompressedOops::is_null(value)) {
     return false;
@@ -394,7 +398,7 @@ inline bool G1CMTask::scan_reference(T* p) {
   return deal_with_non_null_reference(p, CompressedOops::decode_not_null(value));
 }
 
-inline bool G1CMTask::deal_with_non_null_reference(const void* p, oop obj) {
+ALWAYSINLINE bool G1CMTask::deal_with_non_null_reference(const void* p, oop obj) {
   if (!G1HeapRegion::is_in_same_region(p, obj)) {
     inc_incoming_refs(obj);
   }
