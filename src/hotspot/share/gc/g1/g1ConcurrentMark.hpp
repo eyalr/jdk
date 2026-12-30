@@ -873,7 +873,13 @@ private:
   size_t start_partial_array_processing(objArrayOop obj);
   // Process the given continuation. Returns the number of words scanned.
   size_t process_partial_array(const G1TaskQueueEntry& task, bool stolen);
-  // Apply the closure to the given range of elements in the objArray.
+
+  // Visit a reference whose slot has already been counted.
+  template <class T>
+  inline bool scan_reference(T* p);
+  inline bool deal_with_non_null_reference(const void* p, oop obj);
+
+  // Scan the given range of elements in the objArray.
   inline void process_array_chunk(objArrayOop obj, size_t start, size_t end);
 public:
   // Resets the task completely for a new marking; should be called right at the beginning of a marking phase.

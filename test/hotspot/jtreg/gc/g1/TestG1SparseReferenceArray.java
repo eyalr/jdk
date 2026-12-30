@@ -74,6 +74,16 @@ public class TestG1SparseReferenceArray {
         }
     }
 
+    private static void verify(Value[] a, int pass) {
+        for (int i = 0; i < a.length; i++) {
+            int id = a[i] == null ? -1 : a[i].id;
+            int expected = populated(i, a.length, pass) ? 257 * pass + i % 257 : -1;
+            if (id != expected) {
+                throw new AssertionError("Unexpected value at " + i + " on pass " + pass);
+            }
+        }
+    }
+
     public static void main(String[] args) {
         Value[] a = new Value[(1 << 20) + 13];
         WB.fullGC();
@@ -83,13 +93,12 @@ public class TestG1SparseReferenceArray {
         for (int pass = 0; pass < 5; pass++) {
             fill(a, pass);
             WB.youngGC();
-            for (int i = 0; i < a.length; i++) {
-                int id = a[i] == null ? -1 : a[i].id;
-                int expected = populated(i, a.length, pass) ? 257 * pass + i % 257 : -1;
-                if (id != expected) {
-                    throw new AssertionError("Unexpected value at " + i + " on pass " + pass);
-                }
-            }
+            verify(a, pass);
+            // Promote the values so the same array is their only strong
+            // reference during concurrent marking.
+            WB.fullGC();
+            WB.g1RunConcurrentGC();
+            verify(a, pass);
         }
     }
 }

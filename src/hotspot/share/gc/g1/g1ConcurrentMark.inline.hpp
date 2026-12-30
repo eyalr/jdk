@@ -185,9 +185,26 @@ inline bool G1CMTask::should_be_sliced(oop obj) {
 
 inline void G1CMTask::process_array_chunk(objArrayOop obj, size_t start, size_t end) {
   precond(obj->is_array_with_oops());
-  obj->oop_iterate_elements_range(_cm_oop_closure,
-                                  checked_cast<int>(start),
-                                  checked_cast<int>(end));
+  if (obj->is_flatArray()) {
+    obj->oop_iterate_elements_range(_cm_oop_closure,
+                                    checked_cast<int>(start),
+                                    checked_cast<int>(end));
+    return;
+  }
+
+  // Each refArray element contributes one visit, including nulls. Limits
+  // are checked after processing the chunk, so account for it only once.
+  _refs_reached += end - start;
+  auto scan = [this, start, end](auto* base) {
+    for (auto* p = base + start; p < base + end; ++p) {
+      scan_reference(p);
+    }
+  };
+  if (UseCompressedOops) {
+    scan(reinterpret_cast<narrowOop*>(obj->base()));
+  } else {
+    scan(reinterpret_cast<oop*>(obj->base()));
+  }
 }
 
 inline void G1ConcurrentMark::update_top_at_mark_start(G1HeapRegion* r) {
@@ -365,11 +382,19 @@ inline bool G1CMTask::make_reference_grey(oop obj) {
 template <class T>
 inline bool G1CMTask::deal_with_reference(T* p) {
   increment_refs_reached();
-  oop const obj = RawAccess<MO_RELAXED>::oop_load(p);
-  if (obj == nullptr) {
+  return scan_reference(p);
+}
+
+template <class T>
+inline bool G1CMTask::scan_reference(T* p) {
+  T const value = RawAccess<MO_RELAXED>::oop_load(p);
+  if (CompressedOops::is_null(value)) {
     return false;
   }
+  return deal_with_non_null_reference(p, CompressedOops::decode_not_null(value));
+}
 
+inline bool G1CMTask::deal_with_non_null_reference(const void* p, oop obj) {
   if (!G1HeapRegion::is_in_same_region(p, obj)) {
     inc_incoming_refs(obj);
   }
