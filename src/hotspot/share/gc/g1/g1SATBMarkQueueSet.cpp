@@ -24,11 +24,13 @@
 
 #include "gc/g1/g1BarrierSet.inline.hpp"
 #include "gc/g1/g1CollectedHeap.inline.hpp"
+#include "gc/g1/g1ConcurrentMark.inline.hpp"
 #include "gc/g1/g1HeapRegion.hpp"
 #include "gc/g1/g1SATBMarkQueueSet.hpp"
 #include "gc/g1/g1ThreadLocalData.hpp"
 #include "gc/shared/satbMarkQueue.hpp"
 #include "oops/oop.hpp"
+#include "utilities/align.hpp"
 #include "utilities/debug.hpp"
 #include "utilities/globalDefinitions.hpp"
 
@@ -113,6 +115,39 @@ public:
   }
 };
 
+// Bulk overwrites often log runs of young objects. If TAMS is at the
+// region bottom, all entries from that region can be discarded.
+static void skip_implicitly_live_entries(SATBMarkQueue& queue) {
+  constexpr size_t step = 64;
+  size_t const capacity = queue.current_capacity();
+  size_t i = queue.index();
+  if (capacity - i < step) {
+    return;
+  }
+
+  void** buf = queue.buffer();
+  G1CollectedHeap* g1h = G1CollectedHeap::heap();
+  HeapWord* const tams = g1h->concurrent_mark()->top_at_mark_start(g1h->addr_to_region(buf[i]));
+  uintptr_t const bottom = align_down(reinterpret_cast<uintptr_t>(buf[i]), G1HeapRegion::GrainBytes);
+  if (reinterpret_cast<uintptr_t>(tams) != bottom) {
+    return;
+  }
+
+  // The buffer is private. Compare only pointer values, since entries
+  // can be stale. Any difference outside the region offset ends the run.
+  for (; capacity - i >= step; i += step) {
+    uintptr_t diff = 0;
+    for (size_t j = 0; j < step; ++j) {
+      diff |= reinterpret_cast<uintptr_t>(buf[i + j]) ^ bottom;
+    }
+    if (diff >= G1HeapRegion::GrainBytes) {
+      break;
+    }
+  }
+  queue.set_index(i);
+}
+
 void G1SATBMarkQueueSet::filter(SATBMarkQueue& queue) {
+  skip_implicitly_live_entries(queue);
   apply_filter(G1SATBMarkQueueFilterFn(), queue);
 }
